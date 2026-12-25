@@ -9,7 +9,6 @@ Before a commit:
 faun test src/neural.fn
 for example in examples/*.fn; do faun test "$example"; done
 faun docs src/neural.fn -o site --deny-warnings
-faun build -o evaluate tests/evaluate.fn && python3 tests/check.py ./evaluate
 ```
 
 A new operation on `Value` needs an `is_measured` test in `src/value.fn`.

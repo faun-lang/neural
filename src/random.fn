@@ -1,7 +1,5 @@
 # Random numbers from a seed, for starting parameters and for sampling.
 
-import elementary {log}
-
 export {uniform_numbers, normal_numbers}
 
 # Returns `count` random numbers from 0 up to but not including 1.
@@ -22,7 +20,7 @@ expect (uniform_numbers(7, 10000).sum() - 5000.0).abs() < 100.0
 normal_numbers : (U64, Nat) -> List(F64)
 normal_numbers(seed, count) -> List.range(count).map(|index| (
   # The Box-Muller transform.
-  distance = (-2.0 * log(1.0 - uniform(seed, 2 * index))).sqrt()
+  distance = (-2.0 * (1.0 - uniform(seed, 2 * index)).log()).sqrt()
   distance * (2.0 * F64.pi * uniform(seed, 2 * index + 1)).cos()
 ))
 expect normal_numbers(1, 2).map(.to_fixed(3)) == ["-0.034", "-2.500"]

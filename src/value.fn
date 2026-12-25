@@ -1,7 +1,5 @@
 # Numbers that record how they were computed, and gradients through them.
 
-import elementary {exp: exp_of, log: log_of, tanh: tanh_of}
-
 export {Value, gradient, softmax, cross_entropy}
 
 # A number inside a [`gradient`](#gradient), with a record of how it was computed.
@@ -95,18 +93,18 @@ Value : [
   # Returns e to the power of the value.
   exp : Value -> Value
   exp(x) -> (
-    power = exp_of(x.to_f64())
+    power = x.to_f64().exp()
     computed(power, [{value: x, slope: power}])
   )
 
   # Returns the natural logarithm.
   log : Value -> Value
-  log(x) -> computed(log_of(x.to_f64()), [{value: x, slope: 1.0 / x.to_f64()}])
+  log(x) -> computed(x.to_f64().log(), [{value: x, slope: 1.0 / x.to_f64()}])
 
   # Returns the hyperbolic tangent, which is between -1 and 1.
   tanh : Value -> Value
   tanh(x) -> (
-    bent = tanh_of(x.to_f64())
+    bent = x.to_f64().tanh()
     computed(bent, [{value: x, slope: 1.0 - bent * bent}])
   )
 
@@ -251,10 +249,10 @@ cross_entropy : (List(Value), Nat) -> Value
 cross_entropy(values, target) -> (
   target < values.size() else return Value.of_f64(F64.infinity)
   highest = largest(values)
-  powers = values.map(|value| exp_of(value.to_f64() - highest))
+  powers = values.map(|value| (value.to_f64() - highest).exp())
   total = powers.sum()
   chosen = values.get(target).ok_or(Value.zero).to_f64()
-  computed(log_of(total) + highest - chosen, values
+  computed(total.log() + highest - chosen, values
     .zip(powers)
     .with_index()
     .map(|(index, (value, power))| (

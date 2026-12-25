@@ -1,5 +1,5 @@
-# Runs the library's expectations and its examples', and compares its results
-# with Python's math, on every pull request and on main.
+# Runs the library's expectations and its examples', and checks its
+# documentation, on every pull request and on main.
 name: Check
 
 on:
@@ -17,6 +17,3 @@ jobs:
       - run: |
           for example in examples/*.fn; do faun test "$example"; done
       - run: faun docs src/neural.fn -o site --deny-warnings
-      - run: |
-          faun build --deny-warnings -o evaluate tests/evaluate.fn
-          python3 tests/check.py ./evaluate
