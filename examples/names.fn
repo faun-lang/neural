@@ -1,0 +1,189 @@
+# Trains a small language model on names, then writes twenty names with it. The
+# model is the GPT from Andrej Karpathy's microgpt, which has one layer, four
+# attention heads and 4,192 parameters, and works a letter at a time.
+#
+#     curl -O https://raw.githubusercontent.com/karpathy/makemore/master/names.txt
+#     faun run examples/names.fn < names.txt
+
+package {uses: {neural: "../src/neural"}}
+
+import neural {
+  Adam,
+  Value,
+  cross_entropy,
+  gradient,
+  normal_numbers,
+  softmax,
+  uniform_numbers,
+}
+
+width = 16
+
+heads = 4
+
+longest = 16
+
+# The letters, then the mark that starts and ends a name.
+mark = 26
+
+steps = 1000
+
+import faun.host {Host}
+
+Matrix = List(List(Value))
+
+Model = {
+  letters: Matrix,
+  positions: Matrix,
+  queries: Matrix,
+  keys: Matrix,
+  values: Matrix,
+  joined: Matrix,
+  widened: Matrix,
+  narrowed: Matrix,
+  scores: Matrix,
+}
+
+parameter_count : Nat
+parameter_count = width * (2 * (mark + 1) + longest + 4 * width + 8 * width)
+
+model_of : List(Value) -> Model
+model_of(parameters) -> (
+  rows = parameters.blocks(width).complete
+  (letters, rows) = rows.split_at(mark + 1)
+  (scores, rows) = rows.split_at(mark + 1)
+  (positions, rows) = rows.split_at(longest)
+  (queries, rows) = rows.split_at(width)
+  (keys, rows) = rows.split_at(width)
+  (values, rows) = rows.split_at(width)
+  (joined, rows) = rows.split_at(width)
+  (widened, rows) = rows.split_at(4 * width)
+  narrowed = rows.flatten().blocks(4 * width).complete
+  {letters, positions, queries, keys, values, joined, widened, narrowed, scores}
+)
+
+times : (List(Value), Matrix) -> List(Value)
+times(xs, matrix) -> matrix.map(|row| Value.dot(row, xs))
+
+plus : (List(Value), List(Value)) -> List(Value)
+plus(xs, ys) -> xs.map2(ys, Value.add)
+
+# Scales the values so that their squares average one.
+normalized : List(Value) -> List(Value)
+normalized(xs) -> (
+  mean = Value.dot(xs, xs).scale(1.0 / F64.round_of_nat(xs.size()))
+  factor = Value.of_f64(1.0) / (mean + Value.of_f64(1e-5)).sqrt()
+  xs.map(|x| x * factor)
+)
+
+# The key and value of each earlier letter, which attention reads.
+Memory = {keys: Matrix, values: Matrix}
+
+nothing : Memory
+nothing = {keys: [], values: []}
+
+# A score for each letter that could come next. Higher is more likely.
+next_letter : (Model, Memory, Nat, Nat) -> (Memory, List(Value))
+next_letter(model, memory, position, letter) -> (
+  meaning = model.letters.get(letter).ok_or([])
+  x = normalized(plus(meaning, model.positions.get(position).ok_or([])))
+
+  read = normalized(x)
+  query = times(read, model.queries)
+  memory = {
+    keys: memory.keys.append(times(read, model.keys)),
+    values: memory.values.append(times(read, model.values)),
+  }
+  attended = List.range(heads).flat_map(|head| attend(head, query, memory))
+  x = plus(x, times(attended, model.joined))
+
+  thought = times(normalized(x), model.widened).map(.relu())
+  x = plus(x, times(thought, model.narrowed))
+  (memory, times(x, model.scores))
+)
+
+# One head's average of the values, weighted by how well each key matches the query.
+attend : (Nat, List(Value), Memory) -> List(Value)
+attend(head, query, {keys, values}) -> (
+  size = width / heads
+  asked = query.slice(head * size, size)
+  fits = keys.map(|key| Value.dot(asked, key.slice(head * size, size)).scale(0.5))
+  weights = softmax(fits)
+  List.range(size).map(|column| Value.dot(
+    weights,
+    values.map(|value| value.get(head * size + column).ok_or(Value.zero)),
+  ))
+)
+
+# The average cross entropy over the name's letters and the mark that ends it.
+loss : (Model, List(Nat)) -> Value
+loss(model, name) -> (
+  targets = name.append(mark).keep(longest)
+  (_, losses) = [mark, *name]
+    .zip(targets)
+    .with_index()
+    .map_with_state(nothing, |memory, (position, (letter, target))| (
+      (remembered, expected) = next_letter(model, memory, position, letter)
+      (remembered, cross_entropy(expected, target))
+    ))
+  losses.sum().scale(1.0 / F64.round_of_nat(losses.size()))
+)
+
+letters_of : Str -> Result(List(Nat), [NotLowercase(Str)])
+letters_of(name) -> name.to_utf8().try_map(|byte|
+  if byte >= 'a' & byte <= 'z' then Ok((byte - 'a').to_nat()) else Error(NotLowercase(name)))
+expect letters_of("bed") == Ok([1, 4, 3])
+expect letters_of("Bed") == Error(NotLowercase("Bed"))
+
+# Writes a name, drawing each letter from what the model expects.
+written : (List(F64), U64) -> Str
+written(parameters, seed) -> continued(
+  model_of(parameters.map(Value.of_f64)),
+  nothing,
+  mark,
+  uniform_numbers(seed, longest).with_index(),
+  "",
+)
+
+continued : (Model, Memory, Nat, List((Nat, F64)), Str) -> Str
+continued(_, _, _, [], name) -> name
+continued(model, memory, letter, [(position, chance), *later], name) -> (
+  (remembered, expected) = next_letter(model, memory, position, letter)
+  # Doubling them favours the likely letters.
+  likely = softmax(expected.map(.scale(2.0))).map(Value.to_f64)
+  next = likely.running_fold(0.0, F64.add).find_index(|sum| chance < sum).ok_or(mark)
+  if next == mark then name
+  else continued(model, remembered, next, later, name.concat(letter_text(next)))
+)
+
+letter_text : Nat -> Str
+letter_text(letter) -> Str.from_utf8(['a' + U8.wrap(letter)]).ok_or("")
+
+train! : (Host, List(List(Nat)), Adam, Nat) => Adam
+train!(host, names, adam, step) -> (
+  name = names.get(step * 7919 % names.size()).ok_or([])
+  result = gradient(adam.parameters(), |parameters| loss(model_of(parameters), name))
+  if step % 100 == 0 then host.println!("step ${step}: loss ${result.value.to_fixed(3)}") else {}
+  rate = 0.01 * (1.0 - F64.round_of_nat(step) / F64.round_of_nat(steps))
+  next = adam.step(result.gradient, rate)
+  if step + 1 >= steps then next else train!(host, names, next, step + 1)
+)
+
+read_names : List(U8) -> Result(List(List(Nat)), _)
+read_names(bytes) -> Str.from_utf8(bytes)?.lines().try_map(letters_of)
+
+main!(host) -> (
+  read_names(host.stdin.read_all!().ok_or([])) is (
+    Ok(names) then (
+      start = normal_numbers(42, parameter_count).map(|x| x * 0.08)
+      adam = train!(host, names, Adam.with_decays(start, {mean: 0.85, square: 0.99}), 0)
+      List.range(20).each!(|index|
+        host.println!(written(adam.parameters(), U64.wrap(index))))
+      host.exit!(0)
+    )
+    Error(reason) then (
+      _ = host.stderr.write!("names: ${reason}\n".to_utf8())
+      host.exit!(1)
+    )
+  )
+)

@@ -1,0 +1,69 @@
+# Trains a network to separate two interleaved half circles of points, then draws
+# the region it assigns to each. This is the demo of Andrej Karpathy's micrograd.
+#
+#     faun run examples/moons.fn
+
+package {uses: {neural: "../src/neural"}}
+
+import neural {Adam, Network, Value, cross_entropy, gradient, normal_numbers}
+
+Point = {x: F64, y: F64, moon: Nat}
+
+points : List(Point)
+points = List
+  .range(100)
+  .zip(normal_numbers(1, 200).blocks(2).complete)
+  .map(|(index, noise)| (
+    angle = F64.pi * F64.round_of_nat(index / 2) / 49.0
+    dx = noise.first().ok_or(0.0) * 0.1
+    dy = noise.last().ok_or(0.0) * 0.1
+    if index % 2 == 0 then {x: angle.cos() + dx, y: angle.sin() + dy, moon: 0}
+    else {x: 1.0 - angle.cos() + dx, y: 0.5 - angle.sin() + dy, moon: 1}
+  ))
+
+# An output for each moon. The larger one is the network's choice.
+network : Network
+network = Network({sizes: [2, 16, 16, 2], activation: Relu})
+
+loss : List(Value) -> Value
+loss(parameters) -> points
+  .map(|{x, y, moon}|
+    cross_entropy(network.outputs(parameters, [Value.of_f64(x), Value.of_f64(y)]), moon))
+  .sum()
+  .scale(1.0 / F64.round_of_nat(points.size()))
+
+trained : Nat -> List(F64)
+trained(steps) -> List
+  .range(steps)
+  .fold(Adam.of_parameters(network.random_parameters(1)), |adam, _|
+    adam.step(gradient(adam.parameters(), loss).gradient, 0.02))
+  .parameters()
+
+chosen : (List(F64), F64, F64) -> Nat
+chosen(parameters, x, y) -> network.predict(parameters, [x, y]) is (
+  [first, second] if second > first then 1
+  _ then 0
+)
+
+correct : List(F64) -> Nat
+correct(parameters) -> points.count(|{x, y, moon}| chosen(parameters, x, y) == moon)
+expect correct(trained(100)) > 95
+
+drawing : List(F64) -> List(Str)
+drawing(parameters) -> List.range(21).map(|row| List.range(61).map(|column| (
+  x = F64.round_of_nat(column) / 15.0 - 1.5
+  y = 1.5 - F64.round_of_nat(row) / 8.0
+  near = points.find(|point| (point.x - x).abs() < 0.034 & (point.y - y).abs() < 0.063)
+  near is (
+    Ok({moon: 0, *}) then "o"
+    Ok(_) then "x"
+    Error(_) if chosen(parameters, x, y) == 0 then "." else " "
+  )
+)).join(""))
+
+main!(host) -> (
+  parameters = trained(100)
+  host.println!("${correct(parameters)} of ${points.size()} points are on the right side")
+  drawing(parameters).each!(|line| host.println!(line))
+  host.exit!(0)
+)

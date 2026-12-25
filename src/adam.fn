@@ -1,0 +1,75 @@
+# The Adam optimizer. Kingma and Ba, https://arxiv.org/abs/1412.6980.
+
+import value {gradient, Value}
+
+export {Adam}
+
+# Parameters in training, with a running mean of each one's gradients and of their
+# squares. A step moves each parameter against its gradient. The distance is
+# about the same for large gradients and small ones.
+Adam : {
+  parameters: List(Trained),
+  decays: Decays,
+  # Each decay to the power of the number of steps so far.
+  remaining: Decays,
+}.(
+  # Returns the optimizer at the start of training.
+  of_parameters : List(F64) -> Adam
+  of_parameters(parameters) -> with_decays(parameters, {mean: 0.9, square: 0.999})
+  expect Adam.of_parameters([1.0, 2.0]).parameters() == [1.0, 2.0]
+
+  # Returns the optimizer at the start of training, with other decays for the
+  # running means.
+  #
+  # Each step multiplies the mean of the gradients and the mean of their
+  # squares by these. `of_parameters` uses 0.9 and 0.999.
+  with_decays : (List(F64), {mean: F64, square: F64}) -> Adam
+  with_decays(parameters, decays) -> Adam({
+    parameters: parameters.map(|number| {number, mean: 0.0, square: 0.0}),
+    decays,
+    remaining: {mean: 1.0, square: 1.0},
+  })
+
+  # Returns the parameters after the steps so far.
+  parameters : Adam -> List(F64)
+  parameters(adam) -> adam.parameters.map(.number)
+
+  # Returns the optimizer after one more step.
+  #
+  # Takes the gradient at the current parameters, and the rate, which is about
+  # how far each parameter moves.
+  step : (Adam, List(F64), F64) -> Adam
+  step(Adam({parameters, decays, remaining}), slopes, rate) -> (
+    left = {mean: remaining.mean * decays.mean, square: remaining.square * decays.square}
+    Adam({
+      parameters: parameters.map2(slopes, |{number, mean, square}, slope| (
+        next_mean = decays.mean * mean + (1.0 - decays.mean) * slope
+        next_square = decays.square * square + (1.0 - decays.square) * slope * slope
+        # Both start at zero, so early on they are too small by a known factor.
+        direction = next_mean / (1.0 - left.mean)
+        size = (next_square / (1.0 - left.square)).sqrt()
+        {number: number - rate * direction / (size + 1e-8), mean: next_mean, square: next_square}
+      )),
+      decays,
+      remaining: left,
+    })
+  )
+  expect Adam.of_parameters([1.0]).step([100.0], 0.1).parameters().map(.to_fixed(6)) == ["0.900000"]
+)
+
+Trained = {number: F64, mean: F64, square: F64}
+
+Decays = {mean: F64, square: F64}
+
+# The lowest point of (x - 3)² is at 3.
+expect List
+  .range(500)
+  .fold(Adam.of_parameters([0.0]), |adam, _| (
+    slopes = gradient(adam.parameters(), |xs| (
+      distance = xs.sum() - Value.of_f64(3.0)
+      distance * distance
+    )).gradient
+    adam.step(slopes, 0.1)
+  ))
+  .parameters()
+  .map(.to_fixed(3)) == ["3.000"]

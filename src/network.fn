@@ -1,0 +1,76 @@
+# Multilayer perceptrons.
+
+import random {normal_numbers}
+import value {Value, gradient}
+
+export {Network.*}
+
+# The shape of a multilayer perceptron: layers of neurons, where each neuron
+# reads every number from the layer before.
+#
+# `sizes` lists the number of inputs, then the number of neurons in each layer,
+# ending with the outputs. The activation is applied to every layer except the
+# last. The parameters are kept in a separate list.
+Network : {sizes: List(Nat), activation: [Relu, Tanh]}.(
+  # Returns how many parameters the network has: for each neuron, a weight for
+  # each number it reads, then a bias.
+  parameter_count : Network -> Nat
+  parameter_count(Network({sizes, *})) ->
+    sizes.map2(sizes.drop(1), |inputs, neurons| neurons * (inputs + 1)).sum()
+  expect Network({sizes: [2, 8, 1], activation: Tanh}).parameter_count() == 33
+
+  # Returns random parameters to start training from.
+  #
+  # The same seed gives the same parameters. Weights are scaled by the size of
+  # their layer, and biases are 0.
+  random_parameters : (Network, U64) -> List(F64)
+  random_parameters(network, seed) -> (
+    Network({sizes, activation}) = network
+    # Kaiming He and others, "Delving Deep into Rectifiers", 2015.
+    gain = activation is (Relu then 2.0.sqrt() Tanh then 1.0)
+    factors = sizes.map2(sizes.drop(1), |inputs, neurons| (
+      deviation = gain / F64.round_of_nat(inputs).sqrt()
+      List.repeat(List.repeat(deviation, inputs).append(0.0), neurons).flatten()
+    ))
+    normal_numbers(seed, network.parameter_count()).map2(factors.flatten(), |x, factor| x * factor)
+  )
+
+  # Returns the network's outputs as values, to compute a loss inside
+  # `gradient`.
+  outputs : (Network, List(Value), List(Value)) -> List(Value)
+  outputs(Network({sizes, activation}), parameters, inputs) ->
+    layers(sizes.drop(1), activation, parameters, inputs)
+  expect gradient([2.0, 3.0, 1.0], |parameters| (
+    network = Network({sizes: [2, 1], activation: Tanh})
+    network.outputs(parameters, [5.0, 7.0].map(Value.of_f64)).sum()
+  )) == {value: 32.0, gradient: [5.0, 7.0, 1.0]}
+
+  # Returns the network's outputs as floats, for a network that is trained.
+  predict : (Network, List(F64), List(F64)) -> List(F64)
+  predict(network, parameters, inputs) -> network
+    .outputs(parameters.map(Value.of_f64), inputs.map(Value.of_f64))
+    .map(Value.to_f64)
+  expect Network({sizes: [2, 1], activation: Tanh}).predict([2.0, 3.0, 1.0], [5.0, 7.0])
+    == [32.0]
+)
+
+layers : (List(Nat), [Relu, Tanh], List(Value), List(Value)) -> List(Value)
+layers([], _, _, inputs) -> inputs
+layers([neurons, *later], activation, parameters, inputs) -> (
+  (own, rest) = parameters.split_at(neurons * (inputs.size() + 1))
+  # A bias is the weight of an input that is always 1.
+  read = inputs.append(Value.of_f64(1.0))
+  sums = own.blocks(read.size()).complete.map(|weights| Value.dot(weights, read))
+  if later.is_empty() then sums
+  else layers(later, activation, rest, sums.map(|sum| activation is (
+    Relu then sum.relu()
+    Tanh then sum.tanh()
+  )))
+)
+
+network : Network
+network = Network({sizes: [2, 4, 3], activation: Relu})
+
+expect network.random_parameters(1).size() == 27
+expect network.predict(network.random_parameters(1), [1.0, 2.0]).size() == 3
+expect network.predict(List.repeat(1.0, 27), [1.0, 2.0]) == [17.0, 17.0, 17.0]

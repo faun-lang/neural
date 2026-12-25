@@ -1,0 +1,296 @@
+# Numbers that record how they were computed, and gradients through them.
+
+import elementary {exp: exp_of, log: log_of, tanh: tanh_of}
+
+export {Value, gradient, softmax, cross_entropy}
+
+# A number inside a [`gradient`](#gradient), with a record of how it was computed.
+#
+# Arithmetic works as on `F64`. For example, the logarithm of 0 is `-F64.infinity`.
+Value : [
+  Constant(F64),
+  Parameter({number: F64, index: Nat}),
+  Computed({number: F64, key: U64, sources: List(Source)}),
+].(
+  # Returns the number as a value that doesn't depend on the parameters, such as
+  # an input or a target.
+  of_f64 : F64 -> Value
+  of_f64(number) -> Constant(number)
+  expect gradient([3.0], |xs| Value.of_f64(2.0) * xs.sum()).gradient == [2.0]
+
+  # Returns the number.
+  to_f64 : Value -> F64
+  to_f64(Constant(number)) -> number
+  to_f64(Parameter({number, *}) | Computed({number, *})) -> number
+  expect (Value.of_f64(2.0) + Value.of_f64(1.0)).to_f64() == 3.0
+
+  # The value 0, so that `List.sum` works on values.
+  zero : Value
+  zero = Constant(0.0)
+
+  # Returns the sum.
+  add : (Value, Value) -> Value
+  add(x, y) -> computed(x.to_f64() + y.to_f64(), [
+    {value: x, slope: 1.0},
+    {value: y, slope: 1.0},
+  ])
+  expect gradient([3.0, 5.0], |xs| xs.sum()) == {value: 8.0, gradient: [1.0, 1.0]}
+
+  # Returns the difference.
+  sub : (Value, Value) -> Value
+  sub(x, y) -> computed(x.to_f64() - y.to_f64(), [
+    {value: x, slope: 1.0},
+    {value: y, slope: -1.0},
+  ])
+
+  # Returns the product.
+  mul : (Value, Value) -> Value
+  mul(x, y) -> computed(x.to_f64() * y.to_f64(), [
+    {value: x, slope: y.to_f64()},
+    {value: y, slope: x.to_f64()},
+  ])
+  expect gradient([3.0], |xs| xs.sum() * xs.sum()) == {value: 9.0, gradient: [6.0]}
+
+  # Returns the quotient.
+  div : (Value, Value) -> Value
+  div(x, y) -> (
+    quotient = x.to_f64() / y.to_f64()
+    computed(quotient, [
+      {value: x, slope: 1.0 / y.to_f64()},
+      {value: y, slope: -quotient / y.to_f64()},
+    ])
+  )
+
+  # Returns the value with its sign changed.
+  neg : Value -> Value
+  neg(x) -> x.scale(-1.0)
+
+  # Returns the value times a number.
+  scale : (Value, F64) -> Value
+  scale(x, factor) -> computed(x.to_f64() * factor, [{value: x, slope: factor}])
+  expect gradient([3.0], |xs| xs.sum().scale(2.0)) == {value: 6.0, gradient: [2.0]}
+
+  # Returns the sum of the products of the values at the same positions.
+  #
+  # Extra values in the longer list are ignored.
+  dot : (List(Value), List(Value)) -> Value
+  dot(xs, ys) -> (
+    total = xs.zip(ys).fold(0.0, |sum, (x, y)| sum + x.to_f64() * y.to_f64())
+    computed(total, xs.zip(ys).flat_map(|(x, y)| [
+      {value: x, slope: y.to_f64()},
+      {value: y, slope: x.to_f64()},
+    ]))
+  )
+  expect gradient([3.0, 5.0], |xs| Value.dot(xs, [Value.of_f64(1.0), Value.of_f64(2.0)]))
+    == {value: 13.0, gradient: [1.0, 2.0]}
+
+  # Returns the square root.
+  sqrt : Value -> Value
+  sqrt(x) -> (
+    root = x.to_f64().sqrt()
+    computed(root, [{value: x, slope: 0.5 / root}])
+  )
+  expect gradient([4.0], |xs| xs.sum().sqrt()) == {value: 2.0, gradient: [0.25]}
+
+  # Returns e to the power of the value.
+  exp : Value -> Value
+  exp(x) -> (
+    power = exp_of(x.to_f64())
+    computed(power, [{value: x, slope: power}])
+  )
+
+  # Returns the natural logarithm.
+  log : Value -> Value
+  log(x) -> computed(log_of(x.to_f64()), [{value: x, slope: 1.0 / x.to_f64()}])
+
+  # Returns the hyperbolic tangent, which is between -1 and 1.
+  tanh : Value -> Value
+  tanh(x) -> (
+    bent = tanh_of(x.to_f64())
+    computed(bent, [{value: x, slope: 1.0 - bent * bent}])
+  )
+
+  # Returns the value if it is positive, or else 0.
+  relu : Value -> Value
+  relu(x) -> if x.to_f64() > 0.0 then x else zero
+  expect gradient([3.0], |xs| xs.sum().relu()) == {value: 3.0, gradient: [1.0]}
+  expect gradient([-3.0], |xs| xs.sum().relu()) == {value: 0.0, gradient: [0.0]}
+
+  # Writes the number.
+  inspect : Value -> Str
+  inspect(x) -> x.to_f64().inspect()
+)
+
+# A value that another was computed from, and how much the other changes for
+# each unit that this one does.
+Source = {value: Value, slope: F64}
+
+computed : (F64, List(Source)) -> Value
+computed(number, sources) -> (
+  varying = sources.keep_if(|{value, *}| !(value is Constant(_)))
+  if varying.is_empty() then Constant(number)
+  else Computed({number, key: key_of_sources(varying), sources: varying})
+)
+
+# Faun can't tell a value used twice from two equal values, so this key identifies
+# a value by its sources and slopes. Two values with the same key can share a
+# step, because they split their gradient among the same sources the same way.
+key_of_sources : List(Source) -> U64
+key_of_sources(sources) -> sources.fold(0x9e3779b97f4a7c15, |key, {value, slope}|
+  mix(mix(key ^ key_of(value)) ^ slope.to_bits()))
+
+key_of : Value -> U64
+key_of(Constant(_)) -> 0
+key_of(Parameter({index, *})) -> mix(U64.wrap(index + 1))
+key_of(Computed({key, *})) -> key
+
+mix : U64 -> U64
+mix(word) -> (
+  product = word * 0xbf58476d1ce4e5b9
+  product ^ (product >> 32)
+)
+
+# Returns the function's result, and its slope with respect to each parameter.
+#
+# A slope of 2 means that raising the parameter by a small amount raises the
+# result by twice that amount.
+#
+# Gradients can't be nested. An inner `gradient` whose function reads values from
+# the outer one gives wrong slopes.
+gradient : (List(F64), List(Value) -> Value) -> {value: F64, gradient: List(F64)}
+gradient(parameters, compute) -> (
+  result = compute(parameters.with_index().map(|(index, number)| Parameter({number, index})))
+  {value: result.to_f64(), gradient: slopes(result, parameters.size())}
+)
+expect gradient([2.0, -3.0, 10.0], |values| values is (
+  [a, b, c] then a * b + c
+  _ then Value.zero
+)) == {value: 4.0, gradient: [-3.0, 2.0, 1.0]}
+
+expect gradient([1.0], |_| Value.of_f64(7.0)) == {value: 7.0, gradient: [0.0]}
+expect gradient([1.0, 2.0], |xs| xs.last().ok_or(Value.zero)) == {value: 2.0, gradient: [0.0, 1.0]}
+# Each step uses the value before it twice.
+expect gradient([1.0], |xs| List.range(60).fold(xs.sum(), |x, _| x + x)).gradient
+  == [1152921504606846976.0]
+expect gradient([1.0], |xs| List.range(100000).fold(xs.sum(), |x, _| x + xs.sum())).gradient
+  == [100001.0]
+
+# The gradient of the result. Places number the parameters first and then the
+# computed values, each after its sources.
+slopes : (Value, Nat) -> List(F64)
+slopes(result, count) -> (
+  {steps, places} = ordered([Enter(result)], {places: Map.empty, steps: [], count})
+  size = count + steps.size()
+  totals = List.repeat(0.0, size).set(place_of(result, places).ok_or(size), 1.0)
+  passed_back(steps, size, totals).keep(count)
+)
+
+# The place and slope of each source of a value.
+Step = List({from: Nat, slope: F64})
+
+Places = Map(U64, Nat)
+
+place_of : (Value, Places) -> Result(Nat, [Missing])
+place_of(Constant(_), _) -> Error(Missing)
+place_of(Parameter({index, *}), _) -> Ok(index)
+place_of(Computed({key, *}), places) -> places.get(key)
+
+# Adds each value's share to its sources, from the result back.
+passed_back : (List(Step), Nat, List(F64)) -> List(F64)
+passed_back([], _, totals) -> totals
+passed_back([*earlier, step], size, totals) -> (
+  total = totals.get(size - 1).ok_or(0.0)
+  passed_back(earlier, size - 1, step.fold(totals, |sums, {from, slope}|
+    sums.update(from, |sum| sum + total * slope)))
+)
+
+Visit = [Enter(Value), Leave({key: U64, sources: List(Source)})]
+
+# Keeps its own stack, because a sum of 100,000 values is nested 100,000 deep.
+ordered :
+  (List(Visit), {places: Places, steps: List(Step), count: Nat}) ->
+    {places: Places, steps: List(Step)}
+ordered([], {places, steps, *}) -> {places, steps}
+ordered([*visits, Enter(Computed({key, sources, *}))], order)
+  if !order.places.contains(key) then ordered(
+    visits.append(Leave({key, sources})).concat(sources.map(|{value, *}| Enter(value))),
+    order,
+  )
+ordered([*visits, Enter(_)], order) -> ordered(visits, order)
+ordered([*visits, Leave({key, sources})], {places, steps, count}) -> (
+  step = sources.map(|{value, slope}| {from: place_of(value, places).ok_or(0), slope})
+  ordered(visits, {
+    places: places.insert(key, count + steps.size()),
+    steps: steps.append(step),
+    count,
+  })
+)
+
+# Returns probabilities in proportion to e to the power of each value. They add up
+# to 1.
+softmax : List(Value) -> List(Value)
+softmax(values) -> (
+  # Subtracting the largest avoids an overflow and gives the same probabilities.
+  highest = Value.of_f64(largest(values))
+  powers = values.map(|value| (value - highest).exp())
+  total = powers.sum()
+  powers.map(|power| power / total)
+)
+expect softmax([Value.zero, Value.zero]).map(Value.to_f64) == [0.5, 0.5]
+expect softmax([Value.of_f64(1000.0), Value.zero]).map(Value.to_f64) == [1.0, 0.0]
+
+largest : List(Value) -> F64
+largest(values) -> values.map(Value.to_f64).max().ok_or(0.0)
+
+# Returns the negative logarithm of the target's probability, where `target` is a
+# position in the list and the probabilities are the [`softmax`](#softmax) of the
+# values.
+#
+# A target past the end has a probability of 0, so the result is infinity.
+cross_entropy : (List(Value), Nat) -> Value
+cross_entropy(values, target) -> (
+  target < values.size() else return Value.of_f64(F64.infinity)
+  highest = largest(values)
+  powers = values.map(|value| exp_of(value.to_f64() - highest))
+  total = powers.sum()
+  chosen = values.get(target).ok_or(Value.zero).to_f64()
+  computed(log_of(total) + highest - chosen, values
+    .zip(powers)
+    .with_index()
+    .map(|(index, (value, power))| (
+      {value, slope: power / total - (if index == target then 1.0 else 0.0)}
+    )))
+)
+expect cross_entropy([Value.zero, Value.zero], 0).to_f64() == 0.6931471805599453
+expect gradient([0.0, 0.0], |xs| cross_entropy(xs, 0)).gradient == [-0.5, 0.5]
+expect cross_entropy([Value.zero, Value.zero], 2).to_f64() == F64.infinity
+
+# Compares the gradient at two numbers with the change from moving each by 1e-5.
+is_measured : (F64, F64, (Value, Value) -> Value) -> Bool
+is_measured(x, y, compute) -> (
+  computed_slopes = gradient([x, y], |values| values is (
+    [a, b] then compute(a, b)
+    _ then Value.zero
+  )).gradient
+  along_x = measured(x, |moved| compute(Value.of_f64(moved), Value.of_f64(y)))
+  along_y = measured(y, |moved| compute(Value.of_f64(x), Value.of_f64(moved)))
+  computed_slopes.zip([along_x, along_y]).all(|(slope, expected)|
+    (slope - expected).abs() < 1e-6 * (1.0 + slope.abs()))
+)
+
+measured : (F64, F64 -> Value) -> F64
+measured(x, compute) ->
+  (compute(x + 1e-5).to_f64() - compute(x - 1e-5).to_f64()) / 2e-5
+
+expect is_measured(1.5, 0.7, |x, y| x + y * x)
+expect is_measured(1.5, 0.7, |x, y| x - y - x)
+expect is_measured(1.5, -0.7, |x, y| x / y)
+expect is_measured(1.5, 0.7, |x, y| -x * y.scale(3.0))
+expect is_measured(1.5, 0.7, |x, y| (x * y).sqrt())
+expect is_measured(1.5, 0.7, |x, y| (x * y).exp() + x)
+expect is_measured(1.5, 0.7, |x, y| (x * y).log() + y)
+expect is_measured(1.5, 0.7, |x, y| (x * y).tanh())
+expect is_measured(1.5, -0.7, |x, y| x.relu() * y + y.relu())
+expect is_measured(1.5, 0.7, |x, y| Value.dot([x, y, x], [y, y, x]))
+expect is_measured(1.5, 0.7, |x, y| softmax([x, y, x * y]).map(|p| p * p * x).sum())
+expect is_measured(1.5, 0.7, |x, y| cross_entropy([x, y, x * y, y], 2))
