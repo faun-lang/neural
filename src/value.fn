@@ -18,8 +18,7 @@ Value : [
 
   # Returns the number.
   to_f64 : Value -> F64
-  to_f64(Constant(number)) -> number
-  to_f64(Parameter({number, *}) | Computed({number, *})) -> number
+  to_f64(Constant(number) | Parameter({number, *}) | Computed({number, *})) -> number
   expect (Value.of_f64(2.0) + Value.of_f64(1.0)).to_f64() == 3.0
 
   # The value 0, so that `List.sum` works on values.
@@ -125,7 +124,7 @@ Source = {value: Value, slope: F64}
 
 computed : (F64, List(Source)) -> Value
 computed(number, sources) -> (
-  varying = sources.keep_if(|{value, *}| !(value is Constant(_)))
+  varying = sources.drop_if(|{value, *}| value is Constant(_))
   if varying.is_empty() then Constant(number)
   else Computed({number, key: key_of_sources(varying), sources: varying})
 )
